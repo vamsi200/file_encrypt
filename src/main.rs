@@ -1,55 +1,22 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
+mod config;
+mod crypto;
+mod gui;
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2, Params,
+    Argon2,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use pico_args::Arguments;
-use rand::RngCore;
 use std::fs::{self, File};
-use std::io::BufWriter;
-use std::io::Read;
 use std::io::{self, Write};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::{env, process};
 use std::{error::Error, time};
 use walkdir::WalkDir;
-const NONCE_SIZE: usize = 12;
-const SALT_SIZE: usize = 16;
-const CHUNK_SIZE: usize = 4096;
 const RESTRICTED_DIRECTORIES: [&str; 9] = [
     "/root", "/etc", "/bin", "/boot", "/dev", "/proc", "/sys", "/var", "/usr",
 ];
-
-struct FileValidator {
-    target_file: String,
-    target_directory: String,
-}
-
-impl FileValidator {
-    fn validate_dir_exists(&self) -> Result<bool, std::io::Error> {
-        fs::metadata(&self.target_directory)?
-            .is_dir()
-            .then_some(true)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "[Error] Not a directory")
-            })
-    }
-
-    fn validate_file_exists(&self) -> Result<bool, std::io::Error> {
-        let complete_path = format!("{}/{}", self.target_directory, self.target_file);
-        fs::metadata(complete_path)?
-            .is_file()
-            .then_some(true)
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "[Error] File Not Found")
-            })
-    }
-}
 
 struct ApplicationDirectoryManager;
 
@@ -80,6 +47,7 @@ impl ApplicationDirectoryManager {
         (encrypt_app_path, master_password_path)
     }
 }
+
 fn validate_master_password(password_input: &str) -> Result<bool, io::Error> {
     match ApplicationDirectoryManager::validate_master_password_file() {
         Ok(_) => {
@@ -117,7 +85,6 @@ fn validate_master_password(password_input: &str) -> Result<bool, io::Error> {
 fn generate_password_hash() -> Result<String, std::io::Error> {
     print!("> Enter the Master Password: ");
     io::stdout().flush()?;
-    //io::stdin().read_line(&mut master_password_input)?;
     let master_password_input = rpassword::read_password().expect("Error reading password");
 
     let master_password_input = master_password_input.trim();
@@ -180,143 +147,28 @@ fn initialize_application_directory(hashed_master_password: &[u8]) -> io::Result
     Ok(())
 }
 
-fn generate_encryption_key(master_password: &str, password_salt: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let params = Params::new(512 * 1024, 10, 4, Some(32)).unwrap();
-
-    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    argon2
-        .hash_password_into(master_password.as_bytes(), password_salt, &mut key)
-        .unwrap();
-
-    key
-}
-
-fn decrypt_encrypted_file(
-    target_file: &str,
-    output_path: &str,
-    master_password: &str,
-) -> Result<(), std::io::Error> {
-    let file_validator = FileValidator {
-        target_file: target_file.to_string(),
-        target_directory: output_path.to_string(),
-    };
-
-    if !file_validator.validate_dir_exists()? {
-        eprintln!("[Error] Directory does not exist.");
-        return Ok(());
-    }
-
-    if !file_validator.validate_file_exists()? {
-        eprintln!("[Error] File does not exist");
-        return Ok(());
-    }
-
-    let input_file_path = format!("{}/{}", output_path, target_file);
-    let input_file = BufReader::new(File::open(&input_file_path)?);
-
-    let mut reader = input_file;
-
-    let mut password_salt = [0u8; SALT_SIZE];
-    reader.read_exact(&mut password_salt)?;
-
-    let encryption_key = generate_encryption_key(master_password, &password_salt);
-    let cipher = Aes256Gcm::new_from_slice(&encryption_key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-
-    let decrypted_filename = target_file.trim_end_matches(".enc");
-    let output_file_path = if output_path.ends_with("/") {
-        format!("{}{}", output_path, decrypted_filename)
-    } else {
-        format!("{}/{}", output_path, decrypted_filename)
-    };
-    let mut output_file = BufWriter::new(File::create(&output_file_path)?);
-
-    loop {
-        let mut nonce_bytes = [0u8; NONCE_SIZE];
-        match reader.read_exact(&mut nonce_bytes) {
-            Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
-        }
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let mut len_buf = [0u8; 4];
-        reader.read_exact(&mut len_buf)?;
-        let chunk_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut encrypted_chunk = vec![0u8; chunk_len];
-        reader.read_exact(&mut encrypted_chunk)?;
-
-        let decrypted_chunk = cipher
-            .decrypt(nonce, encrypted_chunk.as_ref())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-
-        output_file.write_all(&decrypted_chunk)?;
-    }
-
-    output_file.flush()?;
-    Ok(())
-}
-
 fn encrypt_target_file(
     target_file: &str,
     output_path: &str,
-    master_password: &str,
-) -> Result<(), std::io::Error> {
-    let file_validator = FileValidator {
-        target_file: target_file.to_string(),
-        target_directory: output_path.to_string(),
-    };
+    password: &str,
+    kdf: config::KdfConfig,
+) -> io::Result<()> {
+    let input = Path::new(output_path).join(target_file);
+    let output = Path::new(output_path).join(format!("{target_file}.enc"));
+    crypto::process(&input, &output, password, Some(kdf))
+}
 
-    if !file_validator.validate_dir_exists()? {
-        eprintln!("[Error] Directory does not exist.");
-        return Ok(());
-    }
-
-    if !file_validator.validate_file_exists()? {
-        eprintln!("[Error] File does not exist");
-        return Ok(());
-    }
-
-    let mut password_salt = [0u8; 16];
-    OsRng.fill_bytes(&mut password_salt);
-    let encryption_key = generate_encryption_key(master_password, &password_salt);
-    let cipher = Aes256Gcm::new_from_slice(&encryption_key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-
-    let input_file_path = format!("{}/{}", output_path, target_file);
-    let encrypted_file_path = format!("{}/{}.enc", output_path, target_file);
-
-    let input_file = BufReader::new(File::open(&input_file_path)?);
-    let mut encrypted_file = BufWriter::new(File::create(&encrypted_file_path)?);
-
-    encrypted_file.write_all(&password_salt)?;
-
-    let mut buffer = [0u8; CHUNK_SIZE];
-    let mut reader = input_file;
-    loop {
-        let bytes_read = reader.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        let chunk = &buffer[..bytes_read];
-        let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let encrypted_chunk = cipher
-            .encrypt(nonce, chunk)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-
-        encrypted_file.write_all(&nonce_bytes)?;
-        let chunk_len = (encrypted_chunk.len() as u32).to_be_bytes();
-        encrypted_file.write_all(&chunk_len)?;
-        encrypted_file.write_all(&encrypted_chunk)?;
-    }
-
-    encrypted_file.flush()?;
-    Ok(())
+fn decrypt_encrypted_file(target_file: &str, output_path: &str, password: &str) -> io::Result<()> {
+    let name = target_file
+        .strip_suffix(".enc")
+        .filter(|s| !matches!(*s, "" | "." | ".."))
+        .ok_or_else(|| io::Error::other("Invalid encrypted filename"))?;
+    crypto::process(
+        &Path::new(output_path).join(target_file),
+        &Path::new(output_path).join(name),
+        password,
+        None,
+    )
 }
 
 fn validate_directory_access(directory_path: &Path) -> bool {
@@ -438,7 +290,8 @@ where
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn cli_main() -> Result<(), Box<dyn Error>> {
+    let config = config::Config::load()?;
     let mut cli_parser = Arguments::from_env();
     let target_directory: Option<String> = cli_parser.opt_value_from_str("-d").unwrap_or(None);
     let perform_encryption = cli_parser.contains("--encrypt");
@@ -566,7 +419,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             io::stdin().read_line(&mut input)?;
             let input = input.trim().to_lowercase();
             if input == "y" {
-                validate_and_exec(&files_to_encrypt, &directory_path, encrypt_target_file)?;
+                validate_and_exec(&files_to_encrypt, &directory_path, |name, dir, pass| {
+                    encrypt_target_file(name, dir, pass, config.kdf)
+                })?;
             }
         }
     } else if perform_decryption {
@@ -596,4 +451,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    if env::args_os().len() == 1 || env::args_os().nth(1).is_some_and(|a| a == "--gui") {
+        gui::run_gui()
+    } else {
+        cli_main()
+    }
 }
